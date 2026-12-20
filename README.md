@@ -29,3 +29,18 @@ sqlx database setup
 
 ### Run with formatted logs
 cargo run | bunyan
+
+## Upgrading to immutable releases
+
+Back up the database and release volume together. Before applying migration 07, check for legacy duplicate versions.
+
+```sql
+SELECT channel_id, version, count(*) AS copies
+FROM releases GROUP BY channel_id, version HAVING count(*) > 1;
+```
+
+If this returns rows, compare each stored hash with the actual file and identify the authoritative release before resolving the duplicates. The migration refuses ambiguous data and never picks a winner or deletes history automatically.
+
+New uploads store immutable files named by SHA-256 in the channel directory. Different versions may share a file. A repeated channel/version returns HTTP 409. Existing paths continue to work. A crash before database commit may leave an unreferenced file. A later upload with the same digest verifies and reuses it. Check all database references before cleaning up files.
+
+Deploy the server before the new device builds. Request metadata from `/{project}/{channel}/latest`, then use `GET /releases/{id}` with `Accept: application/octet-stream` to download that exact version. The same ID route still returns JSON for metadata clients. Preserve the Accept header in any proxy and cache configuration.

@@ -7,7 +7,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, Write};
 use tokio_util::io::ReaderStream;
 
 use crate::auth::RequireApiToken;
@@ -76,32 +76,15 @@ fn release_candidates(rows: &[ReleaseRow]) -> Vec<ReleaseCandidate> {
         .collect()
 }
 
-/*
-#[derive(Serialize, Deserialize)]
-struct CreateRelease {
-    version: String,
-    contents: Vec<u8>,
-}
-*/
-
 #[derive(TryFromMultipart)]
 pub struct CreateRelease {
+    #[form_data(limit = "128B")]
     version: String,
     #[form_data(limit = "15MiB")]
     binary: FieldData<NamedTempFile>,
-    //binary: Bytes,
 }
 
-const fn body_limit() -> usize {
-    let base: usize = 10;
-    //15 * base.checked_pow(7).expect("Body limit exponent overflowed")
-    let res = base.checked_pow(7);
-    let result = match res {
-        Some(result) => result,
-        None => panic!("body limit exponent overflowed"),
-    };
-    15 * result
-}
+const MAX_UPLOAD: usize = 15 * 1024 * 1024 + 64 * 1024;
 
 pub fn router() -> Router<(SqlitePool, Arc<Settings>)> {
     Router::new()
@@ -122,7 +105,7 @@ pub fn router() -> Router<(SqlitePool, Arc<Settings>)> {
             "/{project_name}/{channel_name}/new",
             post(create_project_release),
         )
-        .layer(DefaultBodyLimit::max(body_limit()))
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD))
 }
 
 pub async fn show_latest_project_release(
@@ -162,8 +145,16 @@ pub async fn show_latest_project_release(
         .cloned()
         .ok_or(APIError::InternalError)?;
 
+    release_response(release, &headers, &project_name).await
+}
+
+async fn release_response(
+    release: ReleaseRow,
+    headers: &HeaderMap,
+    project_name: &str,
+) -> Result<Response> {
     match headers.get(ACCEPT).map(|x| x.as_bytes()) {
-        Some(b"*/*") => Ok(Json(ReleaseBody {
+        None | Some(b"*/*") => Ok(Json(ReleaseBody {
             release: release.try_into()?,
         })
         .into_response()),
@@ -175,15 +166,20 @@ pub async fn show_latest_project_release(
             let file = tokio::fs::File::open(release.path.clone())
                 .await
                 .map_err(|_| APIError::NotFound)?;
+            let length = file.metadata().await?.len();
             let stream = ReaderStream::new(file);
             let body = Body::from_stream(stream);
             let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
             headers.insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_str("application/octet-stream")?,
             );
-            let filename = release.path.file_name().ok_or(APIError::InternalError)?;
-            let filename = filename.to_str().ok_or(APIError::InternalError)?;
+            let filename = format!(
+                "{}v{}",
+                ResourceName::parse(project_name)?.as_str(),
+                parse_version(&release.version)?
+            );
 
             headers.insert(
                 header::CONTENT_DISPOSITION,
@@ -191,15 +187,7 @@ pub async fn show_latest_project_release(
             );
             Ok((headers, body).into_response())
         }
-        None => {
-            tracing::error!("no response type");
-            Err(APIError::RequestError)
-        }
-        Some(_bad_type) => {
-            tracing::error!("unsupported header type");
-            //tracing::error!("unsupported header type: {bad_type}");
-            Err(APIError::UnsupportedMediaType)
-        }
+        Some(_) => Err(APIError::UnsupportedMediaType),
     }
 }
 
@@ -246,9 +234,10 @@ pub async fn show_previous_project_release(
 }
 
 pub async fn show_project_release(
+    headers: HeaderMap,
     Path(id): Path<i64>,
     State((db, _settings)): State<(SqlitePool, Arc<Settings>)>,
-) -> Result<Json<ReleaseBody>> {
+) -> Result<Response> {
     let release = sqlx::query_as!(
         ReleaseRow,
         r#"
@@ -268,9 +257,7 @@ pub async fn show_project_release(
     .await?
     .ok_or(APIError::NotFound)?;
 
-    Ok(Json(ReleaseBody {
-        release: release.try_into()?,
-    }))
+    release_response(release, &headers, "firmware").await
 }
 
 pub async fn create_project_release(
@@ -279,9 +266,7 @@ pub async fn create_project_release(
     State((db, settings)): State<(SqlitePool, Arc<Settings>)>,
     TypedMultipart(CreateRelease { version, binary }): TypedMultipart<CreateRelease>,
 ) -> Result<Json<ReleaseBody>> {
-    // All three values end up as path components under release_path.
-    // ResourceName rejects separators/dots, and rendered semver cannot
-    // contain them, so the joined path cannot escape the release directory.
+    // Only validated names and a server-generated digest reach the filesystem.
     let project_name = ResourceName::parse(&project_name)?;
     let channel_name = ResourceName::parse(&channel_name)?;
     let version = parse_version(&version)?.to_string();
@@ -303,49 +288,81 @@ pub async fn create_project_release(
     .await?
     .ok_or(APIError::NotFound)?;
 
-    // A version maps to exactly one file path, so a re-upload of an existing
-    // version would silently overwrite the file older rows point at. Refuse.
-    let existing = sqlx::query_scalar!(
-        r#"select count(*) as "count: i64" from releases where channel_id = $1 and version = $2"#,
-        channel_id,
-        version
-    )
-    .fetch_one(&db)
-    .await?;
-    if existing > 0 {
-        return Err(APIError::Conflict);
-    }
-
     let channel_dir = settings
         .application
         .release_path
         .join(project_name.as_str())
         .join(channel_name.as_str());
-    let release_file = channel_dir.join(format!("{}v{}", project_name.as_str(), version));
-    // Defense in depth: the validated components above make escape
-    // impossible, but never write outside the release directory.
-    if !release_file.starts_with(&settings.application.release_path) {
-        return Err(APIError::RequestError);
-    }
+    publish(&db, channel_dir, channel_id, version, binary.contents)
+        .await
+        .map(Json)
+}
 
-    // Hash the upload before anything is persisted, so the stored hash always
-    // describes the file that lands on disk.
+// Multipart uses the system temp directory, which can be on another mount.
+// Stage and sync on the release volume before taking SQLite's writer lock.
+fn stage(mut upload: NamedTempFile, dir: PathBuf) -> Result<(NamedTempFile, String, PathBuf)> {
+    create_dir_all(&dir)?;
+    let mut staged = NamedTempFile::new_in(&dir)?;
+    upload.rewind()?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 8192];
-    let mut upload = binary.contents.as_file();
-    upload.seek(SeekFrom::Start(0))?;
+    let mut buffer = [0u8; 32768];
     loop {
-        let read = upload.read(&mut buffer)?;
-        if read == 0 {
+        let n = upload.read(&mut buffer)?;
+        if n == 0 {
             break;
         }
-        hasher.update(&buffer[..read]);
+        staged.write_all(&buffer[..n])?;
+        hasher.update(&buffer[..n]);
     }
+    if staged.as_file().metadata()?.len() == 0 {
+        return Err(APIError::RequestError);
+    }
+    staged.as_file().sync_all()?;
     let hash = hex::encode(hasher.finalize());
+    let path = dir.join(format!("sha256-{hash}"));
+    Ok((staged, hash, path))
+}
 
-    let release_path = release_file.to_str().ok_or(APIError::InternalError)?;
+fn install(staged: NamedTempFile, path: PathBuf) -> Result<()> {
+    match staged.persist_noclobber(&path) {
+        Ok(_) => {}
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Another version may share these bytes, or a crash may have left
+            // an unreferenced object. Never trust an existing name alone.
+            let mut existing = std::fs::File::open(&path)?;
+            let mut digest = Sha256::new();
+            let mut buf = [0; 32768];
+            loop {
+                let n = existing.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                digest.update(&buf[..n]);
+            }
+            let expected = format!("sha256-{}", hex::encode(digest.finalize()));
+            if path.file_name().and_then(|x| x.to_str()) != Some(&expected) {
+                return Err(APIError::InternalError);
+            }
+        }
+        Err(e) => return Err(APIError::PersistBinaryError(e)),
+    }
+    #[cfg(unix)]
+    std::fs::File::open(path.parent().ok_or(APIError::InternalError)?)?.sync_all()?;
+    Ok(())
+}
 
-    create_dir_all(&channel_dir)?;
+async fn publish(
+    db: &SqlitePool,
+    dir: PathBuf,
+    channel_id: i64,
+    version: String,
+    upload: NamedTempFile,
+) -> Result<ReleaseBody> {
+    let (staged, hash, path) = tokio::task::spawn_blocking(move || stage(upload, dir))
+        .await
+        .map_err(|_| APIError::InternalError)??;
+    let release_path = path.to_str().ok_or(APIError::InternalError)?;
+    let mut tx = db.begin().await?;
     let response = sqlx::query!(
         r#"
           INSERT INTO releases
@@ -357,23 +374,18 @@ pub async fn create_project_release(
         release_path,
         channel_id
     )
-    .fetch_one(&db)
+    .fetch_one(&mut *tx)
     .await
     .map_err(conflict_on_unique)?;
     let id = response.id.ok_or(APIError::InternalError)?;
 
-    if let Err(persist_error) = binary.contents.persist(&release_file) {
-        // Compensate: the row exists but the file never landed.
-        if let Err(delete_error) = sqlx::query!(r#"delete from releases where id = $1"#, id)
-            .execute(&db)
-            .await
-        {
-            tracing::error!(
-                "failed to delete release row {id} after a persist failure: {delete_error}"
-            );
-        }
-        return Err(APIError::PersistBinaryError(persist_error));
-    }
+    // The insert reserves the version but readers cannot see it until commit.
+    // On failure or cancellation SQLx rolls back. A file left by an uncertain
+    // commit is immutable and reusable by digest, never a dangling DB row.
+    tokio::task::spawn_blocking(move || install(staged, path))
+        .await
+        .map_err(|_| APIError::InternalError)??;
+    tx.commit().await?;
 
     let release = ReleaseResponse {
         id,
@@ -383,5 +395,141 @@ pub async fn create_project_release(
         updated_at: response.updated_at,
     };
 
-    Ok(Json(ReleaseBody { release }))
+    Ok(ReleaseBody { release })
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    fn upload(data: &[u8]) -> NamedTempFile {
+        let mut f = NamedTempFile::new().unwrap();
+        f.write_all(data).unwrap();
+        f
+    }
+
+    #[tokio::test]
+    async fn concurrent_publishers_cannot_replace_the_winner() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("files");
+        let db = SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(root.path().join("test.db"))
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+        )
+        .await
+        .unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let (first, second) = tokio::join!(
+            publish(&db, dir.clone(), 1, "1.2.3".into(), upload(b"first")),
+            publish(&db, dir.clone(), 1, "1.2.3".into(), upload(b"second"))
+        );
+        let (winner, bytes) = match (first, second) {
+            (Ok(r), Err(APIError::Conflict)) => (r, b"first".as_slice()),
+            (Err(APIError::Conflict), Ok(r)) => (r, b"second".as_slice()),
+            pair => panic!("unexpected publication result: {pair:?}"),
+        };
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT hash, path FROM releases")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, hex::encode(Sha256::digest(bytes)));
+        assert_eq!(winner.release.hash, rows[0].0);
+        assert_eq!(std::fs::read(&rows[0].1).unwrap(), bytes);
+        publish(&db, dir.clone(), 1, "1.2.4".into(), upload(bytes))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // A newer publication cannot change a download pinned by metadata ID.
+        publish(&db, dir, 1, "2.0.0".into(), upload(b"newer"))
+            .await
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/octet-stream"));
+        let response = show_project_release(
+            headers,
+            Path(winner.release.id),
+            State((db, Arc::new(Settings::default()))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            bytes.len().to_string()
+        );
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 64)
+                .await
+                .unwrap(),
+            bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_install_does_not_publish_or_overwrite() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_owned();
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let path = dir.join(format!("sha256-{}", hex::encode(Sha256::digest(b"new"))));
+        std::fs::write(&path, b"unexpected").unwrap();
+        assert!(publish(&db, dir.clone(), 1, "1.0.0".into(), upload(b"new"))
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"unexpected");
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM releases")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        std::fs::remove_file(path).unwrap();
+        publish(&db, dir, 1, "1.0.0".into(), upload(b"new"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn multipart_post_conflicts_and_latest_serves_metadata() {
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = Settings::default();
+        settings.application.release_path = root.path().into();
+        settings.application.api_token = Some("test-only".into());
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let app = crate::routes::api_router().with_state((db, Arc::new(settings)));
+        let request = || {
+            Request::post("/BB%20bot/stable/new")
+            .header(header::AUTHORIZATION, "Bearer test-only")
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=demo")
+            .body(Body::from(concat!(
+                "--demo\r\nContent-Disposition: form-data; name=\"version\"\r\n\r\n1.0.0\r\n",
+                "--demo\r\nContent-Disposition: form-data; name=\"binary\"; filename=\"test.bin\"\r\n",
+                "Content-Type: application/octet-stream\r\n\r\nfirmware\r\n--demo--\r\n"
+            ))).unwrap()
+        };
+        let (a, b) = tokio::join!(
+            app.clone().oneshot(request()),
+            app.clone().oneshot(request())
+        );
+        let mut statuses = [a.unwrap().status(), b.unwrap().status()];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+        let latest = Request::get("/BB%20bot/stable/latest")
+            .header(ACCEPT, "application/json")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(latest).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(std::str::from_utf8(&body)
+            .unwrap()
+            .contains(&hex::encode(Sha256::digest(b"firmware"))));
+    }
 }
