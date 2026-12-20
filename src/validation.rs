@@ -17,6 +17,8 @@ pub enum ValidationError {
     EdgeWhitespace,
     #[error("invalid semver version: {0}")]
     InvalidVersion(#[from] semver::Error),
+    #[error("firmware contains version {embedded:?} but was published as {published}")]
+    FirmwareVersionMismatch { embedded: String, published: String },
 }
 
 /// A project or channel name that is safe to embed in a filesystem path.
@@ -66,6 +68,32 @@ impl ResourceName {
 /// rendered form can never contain a path separator or a `..` segment.
 pub fn parse_version(version: &str) -> Result<Version, ValidationError> {
     Ok(Version::parse(version)?)
+}
+
+/// Bytes of an ESP image needed to read its version.
+pub const FIRMWARE_PREFIX: usize = 80;
+
+/// Rejects an ESP image whose compiled-in version differs from the published
+/// one. A device running it would look outdated forever and reinstall it on
+/// every poll. Uploads without an ESP application descriptor are not checked.
+///
+/// Layout: 24-byte image header, 8-byte segment header, then the descriptor
+/// (magic, secure version, two reserved words, NUL-padded 32-byte version).
+pub fn check_firmware_version(prefix: &[u8], published: &str) -> Result<(), ValidationError> {
+    if prefix.first() != Some(&0xe9)
+        || prefix.get(32..36) != Some(&0xabcd_5432u32.to_le_bytes()[..])
+    {
+        return Ok(());
+    }
+    let field = prefix.get(48..FIRMWARE_PREFIX).unwrap_or_default();
+    let len = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    if &field[..len] == published.as_bytes() {
+        return Ok(());
+    }
+    Err(ValidationError::FirmwareVersionMismatch {
+        embedded: String::from_utf8_lossy(&field[..len]).into_owned(),
+        published: published.to_string(),
+    })
 }
 
 /// Constant-time token comparison so a caller cannot probe the API token
@@ -132,6 +160,23 @@ mod tests {
         assert!(parse_version("../../etc/passwd").is_err());
         assert!(parse_version("not-a-version").is_err());
         assert!(parse_version("1.2").is_err());
+    }
+
+    #[test]
+    fn firmware_version_must_match_when_a_descriptor_is_present() {
+        let mut image = [0u8; FIRMWARE_PREFIX];
+        image[0] = 0xe9;
+        image[32..36].copy_from_slice(&0xabcd_5432u32.to_le_bytes());
+        image[48..53].copy_from_slice(b"1.2.3");
+        assert!(check_firmware_version(&image, "1.2.3").is_ok());
+        assert!(matches!(
+            check_firmware_version(&image, "1.2.4"),
+            Err(ValidationError::FirmwareVersionMismatch { embedded, .. }) if embedded == "1.2.3"
+        ));
+        assert!(check_firmware_version(&image[..60], "1.2.3").is_err());
+        // Not ESP firmware, so there is nothing to compare.
+        assert!(check_firmware_version(b"firmware", "1.2.4").is_ok());
+        assert!(check_firmware_version(b"", "1.2.4").is_ok());
     }
 
     #[test]

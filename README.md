@@ -43,4 +43,6 @@ If this returns rows, compare each stored hash with the actual file and identify
 
 New uploads store immutable files named by SHA-256 in the channel directory. Different versions may share a file. A repeated channel/version returns HTTP 409. Existing paths continue to work. A crash before database commit may leave an unreferenced file. A later upload with the same digest verifies and reuses it. Check all database references before cleaning up files.
 
+An ESP image is rejected with HTTP 400 if the version in its application descriptor differs from the published version. Other file types are not checked.
+
 Deploy the server before the new device builds. Request metadata from `/{project}/{channel}/latest`, then use `GET /releases/{id}` with `Accept: application/octet-stream` to download that exact version. The same ID route still returns JSON for metadata clients. Preserve the Accept header in any proxy and cache configuration.

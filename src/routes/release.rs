@@ -14,7 +14,7 @@ use crate::auth::RequireApiToken;
 use crate::configuration::Settings;
 use crate::release_ordering::{latest_release, previous_release, ReleaseCandidate};
 use crate::routes::error::{conflict_on_unique, APIError, Result};
-use crate::validation::{parse_version, ResourceName};
+use crate::validation::{check_firmware_version, parse_version, ResourceName, FIRMWARE_PREFIX};
 use axum_typed_multipart::{FieldData, TryFromMultipart, TypedMultipart};
 use botifactory_types::{ReleaseBody, ReleaseResponse};
 use semver::Version;
@@ -300,10 +300,20 @@ pub async fn create_project_release(
 
 // Multipart uses the system temp directory, which can be on another mount.
 // Stage and sync on the release volume before taking SQLite's writer lock.
-fn stage(mut upload: NamedTempFile, dir: PathBuf) -> Result<(NamedTempFile, String, PathBuf)> {
+fn stage(
+    mut upload: NamedTempFile,
+    dir: PathBuf,
+    version: &str,
+) -> Result<(NamedTempFile, String, PathBuf)> {
+    upload.rewind()?;
+    let mut prefix = Vec::with_capacity(FIRMWARE_PREFIX);
+    Read::by_ref(&mut upload)
+        .take(FIRMWARE_PREFIX as u64)
+        .read_to_end(&mut prefix)?;
+    check_firmware_version(&prefix, version)?;
+    upload.rewind()?;
     create_dir_all(&dir)?;
     let mut staged = NamedTempFile::new_in(&dir)?;
-    upload.rewind()?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 32768];
     loop {
@@ -358,9 +368,11 @@ async fn publish(
     version: String,
     upload: NamedTempFile,
 ) -> Result<ReleaseBody> {
-    let (staged, hash, path) = tokio::task::spawn_blocking(move || stage(upload, dir))
-        .await
-        .map_err(|_| APIError::InternalError)??;
+    let staged_version = version.clone();
+    let (staged, hash, path) =
+        tokio::task::spawn_blocking(move || stage(upload, dir, &staged_version))
+            .await
+            .map_err(|_| APIError::InternalError)??;
     let release_path = path.to_str().ok_or(APIError::InternalError)?;
     let mut tx = db.begin().await?;
     let response = sqlx::query!(
@@ -488,6 +500,33 @@ mod publication_tests {
         publish(&db, dir, 1, "1.0.0".into(), upload(b"new"))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mismatched_firmware_version_is_not_published() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("files");
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let mut image = [0u8; 200];
+        image[0] = 0xe9;
+        image[32..36].copy_from_slice(&0xabcd_5432u32.to_le_bytes());
+        image[48..53].copy_from_slice(b"0.2.0");
+        let error = publish(&db, dir.clone(), 1, "0.2.1".into(), upload(&image))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        assert!(!dir.exists());
+        let release = publish(&db, dir.clone(), 1, "0.2.0".into(), upload(&image))
+            .await
+            .unwrap();
+        // The whole upload is stored, including the inspected prefix.
+        assert_eq!(release.release.hash, hex::encode(Sha256::digest(image)));
+        let stored = dir.join(format!("sha256-{}", release.release.hash));
+        assert_eq!(std::fs::read(stored).unwrap(), image);
     }
 
     #[tokio::test]
