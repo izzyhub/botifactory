@@ -3,7 +3,7 @@ on:
   push:
     paths:
       # Run if workflow changes
-      - '.github/workflows/audit.yml'
+      - '.gitea/workflows/audit-on-push.yml'
       # Run on changed dependencies
       - '**/Cargo.toml'
       - '**/Cargo.lock'
@@ -14,10 +14,6 @@ on:
     - cron: '0 0 * * *'
   # Run manually
   workflow_dispatch:
-
-env:
-  DATABASE_URL: ${{ vars.DATABASE_URL }}
-  SQLX_OFFLINE: true
 
 jobs:
   audit:
